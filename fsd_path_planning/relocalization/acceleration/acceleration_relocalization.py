@@ -25,11 +25,22 @@ MIN_INLIER_CONES = 4
 MIN_INLIER_SPAN_M = 10.0
 MAX_ANGLE_TO_HEADING_RAD = np.deg2rad(10.0)
 
-# GENTLE-TRIM MODE (current): the initial path is a straight line from the
-# staging point along the car's heading (initial steering ~0, the fit does
-# NOT set the start vector — an early bad fit steered the car hard once).
-# While driving, the path trims toward the measured cone rows with three
-# layers of protection so it can only fix slight missteering:
+# START: if the two-row fit is confident (both rows, plausible lane width, long
+# span, small residuals), the path starts on the measured lane centreline and
+# direction, so a car staged slightly rotated/shifted steers back right away.
+# (The earlier "car always pulls left" turned out to be the steering sensor
+# offset, not a bad fit.) Without a confident fit within a few cycles, the path
+# falls back to a straight line from the staging point along the car's heading.
+MAX_INITIAL_FIT_ATTEMPTS = 30      # planner cycles (~3 s) to wait for a confident fit
+MAX_INITIAL_FIT_MOVE_M = 1.0       # car already rolling: stop waiting, fall back
+MIN_INITIAL_ROW_INLIERS = 4
+MIN_INITIAL_SPAN_M = 15.0
+MIN_INITIAL_LANE_WIDTH_M = 2.5
+MAX_INITIAL_LANE_WIDTH_M = 3.5
+MAX_INITIAL_RMS_M = 0.15
+
+# GENTLE-TRIM while driving: the path trims toward the measured cone rows with
+# three layers of protection so it can only fix slight deviations:
 #   1. tiny per-cycle steps (direction and lateral),
 #   2. a hard TOTAL cap relative to the initial heading / staging spot,
 #   3. fits that disagree wildly with the current path are ignored.
@@ -119,6 +130,7 @@ class AccelerationRelocalizer(Relocalizer):
         self._tracked_span: float = 0.0
         self._last_report_bucket = None
         self._last_reject: str = ""
+        self._initial_attempts: int = 0
 
     def _build_transforms(
         self,
@@ -179,21 +191,47 @@ class AccelerationRelocalizer(Relocalizer):
             )
             return None
 
-        # initial row assignment: split by perpendicular offset from the cone
-        # field's principal direction (robust even if the rows are tilted in
-        # the local frame and cross y=0)
-        centered = candidates - candidates.mean(axis=0)
-        _, _, vt = np.linalg.svd(centered, full_matrices=False)
-        row_normal = np.array([-vt[0, 1], vt[0, 0]])
-        initial_is_left = centered @ row_normal > 0.0
-
-        fit = fit_two_parallel_rows(candidates, initial_is_left=initial_is_left)
+        # initial row assignment: near the car the rows are clearly left/right of
+        # it (y > 0 / y < 0), even when the car is a few degrees rotated; the
+        # second pass below then extends the fit along the whole lane
+        near = candidates[(candidates[:, 0] > -5.0) & (candidates[:, 0] < 20.0)]
+        fit = None
+        if (near[:, 1] > 0).sum() >= 2 and (near[:, 1] < 0).sum() >= 2:
+            fit = fit_two_parallel_rows(near, initial_is_left=near[:, 1] > 0.0)
+            if fit is not None:
+                candidates = near
+        if fit is None:
+            # fallback: split by perpendicular offset from the cone field's
+            # principal direction
+            centered = candidates - candidates.mean(axis=0)
+            _, _, vt = np.linalg.svd(centered, full_matrices=False)
+            row_normal = np.array([-vt[0, 1], vt[0, 0]])
+            initial_is_left = centered @ row_normal > 0.0
+            fit = fit_two_parallel_rows(candidates, initial_is_left=initial_is_left)
         if fit is None:
             self._last_reject = (
                 f"rejected: degenerate fit on {len(candidates)} candidates"
             )
             return None
         slope, intercept_left, intercept_right, is_left, inlier_mask = fit
+
+        # second pass: pick the cones around the fitted lane instead of around the
+        # car's x axis. With the car a few degrees rotated, the far cones of one
+        # row leave the |y|<2.5 band (0.1 m per metre at 6 deg) and that row
+        # would look almost empty.
+        lane_width = intercept_left - intercept_right
+        centre = (intercept_left + intercept_right) / 2.0 if (
+            MIN_LANE_WIDTH_M < lane_width < MAX_LANE_WIDTH_M) else 0.0
+        offset_to_lane = all_cones_local[:, 1] - (slope * all_cones_local[:, 0] + centre)
+        lane_candidates = all_cones_local[np.abs(offset_to_lane) < 2.5]
+        if len(lane_candidates) > len(candidates):
+            refit = fit_two_parallel_rows(
+                lane_candidates,
+                initial_is_left=offset_to_lane[np.abs(offset_to_lane) < 2.5] > 0.0,
+            )
+            if refit is not None:
+                candidates = lane_candidates
+                slope, intercept_left, intercept_right, is_left, inlier_mask = refit
 
         inlier_cones = candidates[inlier_mask]
         span = float(np.ptp(inlier_cones[:, 0])) if len(inlier_cones) else 0.0
@@ -220,6 +258,11 @@ class AccelerationRelocalizer(Relocalizer):
 
         # lane centerline offset from the car (local frame); only trustworthy
         # when both rows are actually seen
+        inlier_is_left = is_left[inlier_mask]
+        row_intercepts = np.where(inlier_is_left, intercept_left, intercept_right)
+        rms = float(np.sqrt(np.mean(
+            (inlier_cones[:, 1] - (slope * inlier_cones[:, 0] + row_intercepts)) ** 2)))
+
         center_intercept = None
         if (
             n_left >= MIN_ROW_INLIERS_FOR_LATERAL
@@ -231,6 +274,10 @@ class AccelerationRelocalizer(Relocalizer):
         return {
             "dir_map": float(np.arctan(slope) + vehicle_yaw),
             "center_intercept": center_intercept,
+            "n_left": n_left,
+            "n_right": n_right,
+            "lane_width": float(intercept_left - intercept_right),
+            "rms": rms,
             "span": span,
             "stats": stats,
             "all_cones": all_cones,
@@ -239,40 +286,72 @@ class AccelerationRelocalizer(Relocalizer):
             "vehicle_yaw": vehicle_yaw,
         }
 
+    def _initial_fit_problem(self, fit: dict | None) -> str | None:
+        """None if the fit is good enough to start on, else the reason."""
+        if fit is None:
+            return self._last_reject
+        if fit["center_intercept"] is None:
+            return f"not both rows / lane width implausible | {fit['stats']}"
+        if min(fit["n_left"], fit["n_right"]) < MIN_INITIAL_ROW_INLIERS:
+            return f"<{MIN_INITIAL_ROW_INLIERS} cones in a row | {fit['stats']}"
+        if not MIN_INITIAL_LANE_WIDTH_M <= fit["lane_width"] <= MAX_INITIAL_LANE_WIDTH_M:
+            return f"lane width {fit['lane_width']:.2f}m | {fit['stats']}"
+        if fit["span"] < MIN_INITIAL_SPAN_M:
+            return f"span<{MIN_INITIAL_SPAN_M}m | {fit['stats']}"
+        if fit["rms"] > MAX_INITIAL_RMS_M:
+            return f"rms {fit['rms']:.2f}m | {fit['stats']}"
+        return None
+
     def do_relocalization_once(
         self,
         cones: List[FloatArray],
         vehicle_position: FloatArray,
         vehicle_direction: FloatArray,
     ) -> Tuple[RelocalizationCallable, RelocalizationCallable] | None:
-        # Accept immediately with the path running straight from the car's
-        # current pose along its heading — the fit does NOT set the start
-        # vector, so initial steering is ~0. Gentle trimming toward the
-        # measured rows only starts afterwards, in _track.
+        self._initial_attempts += 1
+        self._lateral = 0.0
+        self._tracked_span = 0.0
+        fit = self._fit_rows(cones, vehicle_position, vehicle_direction)
+        problem = self._initial_fit_problem(fit)
+
+        if problem is None:
+            # start on the measured lane: centreline point next to the car, along
+            # the fitted row direction
+            vehicle_yaw = fit["vehicle_yaw"]
+            self._theta = fit["dir_map"]
+            self._initial_theta = self._theta
+            self._anchor = np.asarray(vehicle_position, dtype=float) + rotate(
+                np.array([0.0, fit["center_intercept"]]), vehicle_yaw
+            )
+            self._tracked_span = fit["span"]
+            self.last_report = (
+                f"ACCEPTED (fit start): lane dir {np.rad2deg(self._theta):+.2f}deg(map), "
+                f"car heading {np.rad2deg(vehicle_yaw - self._theta):+.2f}deg to the lane, "
+                f"lane centre {fit['center_intercept']:+.2f}m to the car's left, "
+                f"width {fit['lane_width']:.2f}m rms {fit['rms']:.2f}m | {fit['stats']}"
+            )
+            return self._build_transforms()
+
+        moved = float(np.linalg.norm(
+            np.asarray(vehicle_position) - np.asarray(self._original_vehicle_position)))
+        if self._initial_attempts < MAX_INITIAL_FIT_ATTEMPTS and moved < MAX_INITIAL_FIT_MOVE_M:
+            self.last_report = (
+                f"waiting for a confident start fit ({self._initial_attempts}/"
+                f"{MAX_INITIAL_FIT_ATTEMPTS}): {problem}"
+            )
+            return None
+
+        # fallback: straight line from the staging point along the car's heading
         self._theta = float(np.arctan2(*vehicle_direction[::-1]))
         self._initial_theta = self._theta
         self._anchor = np.asarray(vehicle_position, dtype=float).copy()
-        self._lateral = 0.0
-        self._tracked_span = 0.0
-
-        # run the fit for the log so the initial disagreement is visible
-        fit = self._fit_rows(cones, vehicle_position, vehicle_direction)
-        if fit is not None:
-            center = fit["center_intercept"]
-            center_str = "n/a" if center is None else f"{center:+.2f}m"
-            initial_fit = (
-                f"initial fit (not applied): dir={np.rad2deg(fit['dir_map']):+.2f}deg(map) "
-                f"center={center_str} | {fit['stats']}"
-            )
-        else:
-            initial_fit = f"initial fit (not applied): {self._last_reject}"
         self.last_report = (
-            f"ACCEPTED (straight start): heading "
-            f"{np.rad2deg(self._theta):+.2f}deg(map) from staging point, "
-            f"gentle trim active (max {np.rad2deg(MAX_TOTAL_DIRECTION_RAD):.0f}deg/"
-            f"{MAX_TOTAL_LATERAL_M:.1f}m total) | {initial_fit}"
+            f"ACCEPTED (straight start, no confident fit after {self._initial_attempts} "
+            f"tries{', car already moving' if moved >= MAX_INITIAL_FIT_MOVE_M else ''}): "
+            f"heading {np.rad2deg(self._theta):+.2f}deg(map), gentle trim active "
+            f"(max {np.rad2deg(MAX_TOTAL_DIRECTION_RAD):.0f}deg/{MAX_TOTAL_LATERAL_M:.1f}m total) "
+            f"| last fit: {problem}"
         )
-
         return self._build_transforms()
 
     def _track(
